@@ -10,9 +10,10 @@
 
 LOG_TAG(I2SOutput);
 
-// The DMA's buffers: ESP-IDF's defaults, 6 of 240 frames, which is 30 ms at 48 kHz.
+// The DMA's buffers: ESP-IDF's default count. Their length comes from the config's dma_ms, so the DMA
+// holds as long at any rate: ESP-IDF's default of 240 frames is 30 ms at 48 kHz but 90 ms at 16 kHz,
+// which Intercom played with (its finding L6).
 static constexpr uint32_t DMA_BUFFERS = 6;
-static constexpr uint32_t DMA_BUFFER_FRAMES = 240;
 
 // A write that has not gone through in this time means the channel has stopped.
 static constexpr uint32_t WRITE_TIMEOUT_MS = 1000;
@@ -22,17 +23,17 @@ static constexpr uint32_t TASK_STACK_SIZE = 4096;
 esp_err_t I2SOutput::begin(const I2SOutputConfig& config, Source source, I2SOutputTap tap) {
     ESP_ASSERT_RETURN(!_task, ESP_ERR_INVALID_STATE);
     ESP_ASSERT_RETURN(source, ESP_ERR_INVALID_ARG);
-    ESP_ASSERT_RETURN(config.sample_rate_hz > 0 && config.block_ms > 0, ESP_ERR_INVALID_ARG);
+    ESP_ASSERT_RETURN(config.sample_rate_hz > 0 && config.block_ms > 0 && config.dma_ms > 0, ESP_ERR_INVALID_ARG);
 
     _config = config;
     _source = std::move(source);
     _tap = std::move(tap);
 
     _block_samples = (size_t)((uint64_t)config.sample_rate_hz * config.block_ms / 1000);
-    _silence_samples = DMA_BUFFER_FRAMES;
+    _silence_samples = (size_t)((uint64_t)config.sample_rate_hz * config.dma_ms / 1000 / DMA_BUFFERS);
     _dma_buffers = DMA_BUFFERS;
 
-    ESP_ASSERT_RETURN(_block_samples > 0, ESP_ERR_INVALID_ARG);
+    ESP_ASSERT_RETURN(_block_samples > 0 && _silence_samples > 0, ESP_ERR_INVALID_ARG);
 
     // The task copies from these into the DMA's buffers, so they need not be DMA-capable.
     _block = (int16_t*)heap_caps_calloc(_block_samples, sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -41,7 +42,7 @@ esp_err_t I2SOutput::begin(const I2SOutputConfig& config, Source source, I2SOutp
 
     i2s_chan_config_t channel_config = I2S_CHANNEL_DEFAULT_CONFIG(config.port, I2S_ROLE_MASTER);
     channel_config.dma_desc_num = DMA_BUFFERS;
-    channel_config.dma_frame_num = DMA_BUFFER_FRAMES;
+    channel_config.dma_frame_num = (uint32_t)_silence_samples;
     // A buffer the task did not refill in time plays as silence, not as what it held a round ago.
     channel_config.auto_clear_after_cb = true;
     ESP_ERROR_RETURN(i2s_new_channel(&channel_config, &_channel, nullptr));
@@ -87,10 +88,10 @@ esp_err_t I2SOutput::begin(const I2SOutputConfig& config, Source source, I2SOutp
 
     ESP_LOGI(TAG,
              "I2S%d: %s, 16-bit mono in the left slot, %" PRIu32 " Hz, on BCLK %d, WS %d, DOUT %d; %" PRIu32
-             " ms blocks, %" PRId64 " ms of DMA",
+             " ms blocks, %" PRId64 " ms of DMA in %zu buffers of %zu frames",
              (int)config.port, config.format == I2SFormat::MSB ? "MSB" : "Philips", config.sample_rate_hz,
              (int)config.bclk_gpio, (int)config.ws_gpio, (int)config.dout_gpio, config.block_ms,
-             samples_to_us(_dma_buffers * _silence_samples) / 1000);
+             samples_to_us(_dma_buffers * _silence_samples) / 1000, _dma_buffers, _silence_samples);
 
     return ESP_OK;
 }
@@ -143,6 +144,9 @@ void I2SOutput::play() {
 
     ESP_LOGI(TAG, "Started");
 
+    // Before the channel runs, so the handler's time costs no audio.
+    _playing_changed.call(true);
+
     ESP_ERROR_CHECK(i2s_channel_enable(_channel));
 
     // The first block plays once the preload has.
@@ -176,6 +180,8 @@ void I2SOutput::play() {
     if (_tap.reset) {
         _tap.reset();
     }
+
+    _playing_changed.call(false);
 
     ESP_LOGI(TAG, "Stopped after %" PRId64 " ms played, %" PRIu32 " DMA underruns; %" PRIu32 " bytes of stack spare",
              samples_to_us(played) / 1000, _underruns - underruns_before,

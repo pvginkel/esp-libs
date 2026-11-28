@@ -20,6 +20,8 @@ struct AudioPlayerConfig {
     gpio_num_t ws_gpio = GPIO_NUM_NC;
     gpio_num_t dout_gpio = GPIO_NUM_NC;
     I2SFormat format = I2SFormat::PHILIPS;
+    // How much the output's DMA holds (I2SOutputConfig).
+    uint32_t dma_ms = 30;
     // The stream: 16-bit mono at this rate. The depth, the lead and the grace are StreamBufferConfig's.
     uint32_t sample_rate_hz = 48000;
     uint32_t depth_ms = 1000;
@@ -49,7 +51,7 @@ struct AudioPlayerStats {
     // How far the stream reaches ahead of what plays.
     size_t buffered_samples;
     I2SOutputStats output;
-    // All zero until listen().
+    // Zero until listen(), but for sends tried before it.
     UDPReceiverStats receiver;
 };
 
@@ -60,7 +62,7 @@ struct AudioPlayerStats {
 // included, or the tone plays, and stops when neither has anything.
 //
 // listen() opens the UDP port the stream comes in on: the first packet starts the output, and the
-// output stops once the stream has run dry and its grace has passed.
+// output stops once the stream has run dry and its grace has passed. send() sends from that port.
 //
 // Every function may be called from any task: a lock guards the buffer, the tone and the volume
 // against the output's task.
@@ -112,7 +114,21 @@ public:
     // finding H1).
     esp_err_t listen(uint16_t port);
 
+    // Sends a datagram from the port listen() opened, so it leaves from the port the stream comes in on.
+    // A peer such as IntercomServer takes what an intercom's microphone sends only from there. Any task
+    // may call it. False before listen(), while the port opens again after an error, or when lwIP
+    // refuses it; the receiver's stats count each (UDPReceiver::send).
+    bool send(const sockaddr_in& to, const void* data, size_t length) { return _receiver.send(to, data, length); }
+
+    // Whether the output plays: from a stream's first packet, or a tone, until both have ended, the
+    // stream's grace included.
     bool is_playing() const { return _output.is_playing(); }
+    // Adds a handler of a change of is_playing(). Any task may add one, at any time. It runs on the
+    // output's task, before the output starts and after it has stopped, so its time costs no audio but
+    // delays the first block: a handler that publishes over MQTT hands that to a task of its own.
+    void on_playing_changed(std::function<void(bool playing)> handler) {
+        _output.on_playing_changed(std::move(handler));
+    }
     AudioPlayerStats get_stats() const;
     const AudioPlayerConfig& get_config() const { return _config; }
 

@@ -17,9 +17,13 @@ natively:
 The ESP-IDF side is in `src/`, with its headers in `src/include/`:
 
 - `I2SOutput`: the I2S channel, TX only, on its own task.
-- `UDPReceiver`: a UDP port on its own task, each datagram handed on with its sender.
+- `UDPReceiver`: a UDP port on its own task, each datagram handed on with its sender, and a `send()`
+  from the same port.
 - `AudioPlayer`: the stream buffer and a tone, through the volume, out on an `I2SOutput`, with the
   stream in on a `UDPReceiver` once `listen()` opens it.
+
+ToiletAutomation and Intercom use it. Intercom also sends its microphone from the player's port and
+feeds its echo canceller from the output's played-samples tap.
 
 `sdkconfig.defaults` holds two lwIP settings the stream needs. A firmware that uses the component
 lists it in its `SDKCONFIG_DEFAULTS`. An existing `sdkconfig` keeps its old values, so delete it once
@@ -53,7 +57,8 @@ every half second. Two packets of 960 bytes play clean.
 
 A stream that keeps ahead of real time sits on top of the lead, so the depth must hold the lead,
 the sender's lead over real time, and the jitter. IntercomServer keeps 500 ms ahead: the defaults
-then buffer 700 ms and leave 300 ms spare. At 48 kHz the ring takes 96 KB a second.
+then buffer 700 ms and leave 300 ms spare. At 48 kHz the ring takes 96 KB a second, and at 16 kHz
+32 KB.
 
 `StreamBuffer::ring_samples(config)` gives the ring's length in samples. The caller allocates the
 ring, so it picks PSRAM or internal RAM, and passes it to the constructor. `StreamBuffer` is not
@@ -87,8 +92,16 @@ buffer, the tone and the volume against the output's task.
   sender's IPv4 address and port. Call it once the network is up. It turns Wi-Fi modem power save
   off first, for good: with it on, the access point holds the packets until the next beacon, and
   they come in bursts with gaps of 100 to 300 ms (Intercom's finding H1).
-- `is_playing()` and `get_stats()`: the stream buffer's counters, how far it reaches ahead, and the
-  output's and the receiver's counters.
+- `send(to, data, length)`: a datagram from the port `listen()` opened, so it leaves from the port
+  the stream comes in on. IntercomServer takes an intercom's microphone only from there. It is false
+  before `listen()`, while the port opens again after an error, or when lwIP refuses it.
+- `is_playing()`: whether the output plays, from a stream's first packet or a tone until both have
+  ended, the stream's grace included.
+- `on_playing_changed(handler)`: a handler of a change of `is_playing()`, on the output's task. It
+  runs before the output starts and after it has stopped, so its time costs no audio, but it delays
+  the first block. A handler that publishes over MQTT hands that to a task of its own.
+- `get_stats()`: the stream buffer's counters, how far it reaches ahead, and the output's and the
+  receiver's counters.
 
 The stream's first packet starts the output, and the output stops once the stream has run dry and
 waited out its grace. The log has a line for each stream's start, with its sender and first counter,
@@ -102,6 +115,7 @@ and for its end, with what it counted from start to end. An underrun logs a warn
 | `i2s_port` | `I2S_NUM_0` | The I2S port. |
 | `bclk_gpio`, `ws_gpio`, `dout_gpio` | none | The amplifier's BCLK, LRC and DIN. |
 | `format` | `PHILIPS` | `PHILIPS` or `MSB`. ToiletAutomation's board was brought up on Philips, and Intercom's boards use MSB. |
+| `dma_ms` | 30 | What the output's DMA holds, as `I2SOutput` has it. |
 | `sample_rate_hz` | 48000 | The stream's rate, and the output's. |
 | `depth_ms`, `lead_ms`, `grace_ms` | 1000, 200, 500 | The stream buffer's, as `StreamBufferConfig` has them. |
 | `buffer_in_psram` | false | Whether the ring goes in PSRAM rather than internal RAM. |
@@ -123,9 +137,14 @@ and for its end, with what it counted from start to end. An underrun logs a warn
 4. When the source has nothing more, it writes the DMA's depth of silence, so the last block plays
    out, and disables the channel. That stops the clocks, and the MAX98357 mutes.
 
-The stream goes out in the left slot, the one a MAX98357 with its SD pin high plays. The DMA has six
-buffers of 240 frames, 30 ms at 48 kHz. A buffer the task did not refill in time plays as silence and
-counts as an underrun in `get_stats()`.
+The stream goes out in the left slot, the one a MAX98357 with its SD pin high plays. The DMA holds
+`dma_ms` of audio, 30 ms by default, in six buffers: 240 frames each at 48 kHz, ESP-IDF's default,
+and 80 at 16 kHz. It is sized in time because 240 frames are 90 ms at 16 kHz, which Intercom played
+with (its finding L6). A buffer the task did not refill in time plays as silence and counts as an
+underrun in `get_stats()`.
+
+`on_playing_changed(handler)` tells when the output starts and stops, on its task: after the preload
+and before the channel is enabled, and after the channel is disabled.
 
 **The grace is the stream buffer's alone.** A stream that runs dry plays silence for the grace while
 it waits for its next packet (Intercom's finding H3), and the output runs on through it. The output
@@ -139,8 +158,8 @@ output's task:
 - `reset()`: the output starts or has stopped, so the samples after it do not follow on from the
   ones before.
 
-It replaces Intercom's `feed_reference_samples` and `reset_feed_buffer`, for its echo canceller's
-reference.
+Intercom feeds its echo canceller's reference from it: `samples()` goes to its
+`feed_reference_samples` and `reset()` to its `reset_feed_buffer`.
 
 ## `UDPReceiver`
 
@@ -148,6 +167,12 @@ reference.
 blocks on it. Each datagram goes to the handler, on the receiver's task, with its sender's address.
 A datagram longer than 1472 bytes is cut to that. A socket that fails to open, to bind or to receive
 closes and opens again a second later, and counts an error in `get_stats()`.
+
+`send(to, data, length)` sends from the bound socket, so the datagram leaves from the port. Any task
+may call it. A lock guards the socket, so a send never meets one that is closing. With no socket
+bound, before `begin()` or while it opens again, it sends nothing: lwIP would bind another port. A
+send that fails counts in `get_stats()`, and the log has a line for the failures at most once in
+10 s, with the count since the last.
 
 | Field | Default | What it is |
 |---|---|---|

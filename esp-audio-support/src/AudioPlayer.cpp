@@ -69,6 +69,7 @@ esp_err_t AudioPlayer::begin(const AudioPlayerConfig& config, I2SOutputTap tap) 
         .dout_gpio = config.dout_gpio,
         .format = config.format,
         .sample_rate_hz = config.sample_rate_hz,
+        .dma_ms = config.dma_ms,
         .task_priority = config.task_priority,
         .task_core = config.task_core,
     };

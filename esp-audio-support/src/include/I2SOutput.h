@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 
+#include "Callback.h"
 #include "driver/i2s_std.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -26,6 +27,10 @@ struct I2SOutputConfig {
     uint32_t sample_rate_hz = 48000;
     // How much the task takes from its source and writes at a time.
     uint32_t block_ms = 20;
+    // How much the DMA holds, in six buffers: the latency from a write to the speaker, and how late the
+    // task may be with its next block. 30 ms is 240 frames a buffer at 48 kHz, ESP-IDF's default, and 80
+    // at 16 kHz.
+    uint32_t dma_ms = 30;
     // The output's task. It does little work a block, but a late block is heard.
     UBaseType_t task_priority = 7;
     BaseType_t task_core = tskNO_AFFINITY;
@@ -59,6 +64,11 @@ struct I2SOutputTap {
 //
 // It has no grace of its own: a source that waits for a late packet, as AudioPlayer's StreamBuffer
 // does, returns silence meanwhile and keeps it playing.
+//
+// on_playing_changed() tells when it starts and stops playing, on its task: at the start after the
+// preload and before the channel is enabled, and at the end after the channel is disabled. A handler
+// that takes long delays the first block, so one that does real work, such as publishing over MQTT,
+// hands it to a task of its own.
 class I2SOutput {
 public:
     // Fills `block` with the next `count` samples, or is false when there is nothing to play, and leaves
@@ -78,6 +88,7 @@ private:
     int16_t* _silence{};
     size_t _dma_buffers{};
     std::atomic<bool> _playing{};
+    Callback<bool> _playing_changed;
     std::atomic<uint32_t> _starts{};
     std::atomic<uint32_t> _underruns{};
 
@@ -94,6 +105,9 @@ public:
     void start();
 
     bool is_playing() const { return _playing; }
+    // Adds a handler of a change of is_playing(). Any task may add one, at any time. It runs on the
+    // output's task.
+    void on_playing_changed(std::function<void(bool playing)> handler) { _playing_changed.add(std::move(handler)); }
     I2SOutputStats get_stats() const;
 
     const I2SOutputConfig& get_config() const { return _config; }
