@@ -7,9 +7,9 @@ The pure core is in `src/core/`. It includes the C++ standard library only, and 
 natively:
 
 - `StreamBuffer`: the jitter buffer. Each packet is a 4-byte big-endian counter, then 16-bit
-  little-endian PCM. It places each packet by its counter and plays a lost one as silence, and it
-  mixes the streams of several sources, each keyed by an opaque `SourceId` the caller picks. It
-  counts what it does in `stats()`.
+  little-endian PCM. It places each packet by its counter and plays a lost one as silence, ramped
+  at its edges, and it mixes the streams of several sources, each keyed by an opaque `SourceId` the
+  caller picks. It counts what it does in `stats()`.
 - `Gain`: the volume, from 0 to 1, as a gain in dB. 0 mutes.
 - `AutoVolume`: an optional stage that holds the level at or below a target.
 - `ToneSource`: bursts of a sine, a local source the player mixes in.
@@ -63,6 +63,32 @@ then buffer 700 ms and leave 300 ms spare. At 48 kHz the ring takes 96 KB a seco
 `StreamBuffer::ring_samples(config)` gives the ring's length in samples. The caller allocates the
 ring, so it picks PSRAM or internal RAM, and passes it to the constructor. `StreamBuffer` is not
 thread-safe: the caller holds a lock around it.
+
+### The ramps
+
+A hard cut from a sample to silence is a step, and a step clicks: on Intercom's bench, held chords
+with 1% of their packets lost crackled, with nothing counted wrong but the gaps. So where a source's
+stream meets silence, that source alone ramps, before the sources mix: out before a gap and in after
+it, in at a stream's start and on resuming after an underrun, and out at its end. The ramp is a
+raised cosine over 4 ms: 192 samples at 48 kHz, and no more above it, and 64 at 16 kHz. It starts
+and ends flat, and a lost 20 ms packet dips for 28 ms instead of clicking. An edge whose sample at
+the silence is within 32 of zero, -60 dBFS, has no step to hide and does not ramp.
+
+Until the reader gets there, a gap may still fill and a stream may still go on. Each source keeps
+the samples at its edges out of the ring: its stream's last 4 ms, and 4 ms either side of each gap,
+on the heap. When the reader's block reaches an edge with the silence still there, the edge ramps;
+when a packet fills the gap first, the edges go in as they are.
+
+- A packet that comes before the reader's block reaches the ramp before its place, in order or not,
+  plays exactly as it came. A clean or reordered stream that starts and ends near zero plays
+  bit-exact.
+- One that comes after that, still in time for its place, plays but ramps in.
+- One whose place has played counts as late, as before. The silence it left ramped on both sides.
+- A stream that runs dry ramps out when the reader reaches its end, since a gap and an end look the
+  same from there. A packet within the grace resumes it at the lead, ramped in. A stream that ends
+  after the grace has ramped out already.
+- A stream's first packet ramps in unless its first sample is near zero.
+- A packet shorter than the ramp ramps across its length.
 
 ## `Gain`
 

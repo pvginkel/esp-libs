@@ -1,6 +1,8 @@
 #include "StreamBuffer.h"
 
 #include <algorithm>
+#include <cmath>
+#include <numbers>
 
 #include "Mix.h"
 
@@ -16,7 +18,22 @@ int16_t read_sample(const uint8_t* pcm, size_t index) {
     return static_cast<int16_t>(static_cast<uint16_t>(pcm[index * 2] | pcm[index * 2 + 1] << 8));
 }
 
+bool near_zero(int16_t sample) { return sample >= -StreamBuffer::NEAR_ZERO && sample <= StreamBuffer::NEAR_ZERO; }
+
 }  // namespace
+
+template <typename Sample>
+void StreamBuffer::mix_into(uint64_t position, size_t count, Sample sample) {
+    auto index = static_cast<size_t>(position % _capacity);
+
+    for (size_t i = 0; i < count; i++) {
+        mix_sample(_ring[index], sample(i));
+
+        if (++index == _capacity) {
+            index = 0;
+        }
+    }
+}
 
 size_t StreamBuffer::ring_samples(const StreamBufferConfig& config) {
     return static_cast<size_t>(std::max<uint64_t>(ms_to_samples(config.sample_rate_hz, config.depth_ms), 1));
@@ -26,8 +43,18 @@ StreamBuffer::StreamBuffer(const StreamBufferConfig& config, int16_t* ring)
     : _ring(ring),
       _capacity(ring_samples(config)),
       _lead(std::min<uint64_t>(ms_to_samples(config.sample_rate_hz, config.lead_ms), _capacity)),
-      _grace(ms_to_samples(config.sample_rate_hz, config.grace_ms)) {
+      _grace(ms_to_samples(config.sample_rate_hz, config.grace_ms)),
+      _ramp_samples(
+          static_cast<size_t>(std::min<uint64_t>(ms_to_samples(config.sample_rate_hz, RAMP_MS), MAX_RAMP_SAMPLES))),
+      _ramp(_ramp_samples) {
     _sources.reserve(MAX_SOURCES);
+
+    // A raised cosine, each gain taken at the middle of its sample, so a ramp in and its ramp out
+    // mirror each other.
+    for (size_t i = 0; i < _ramp_samples; i++) {
+        const auto phase = std::numbers::pi * (static_cast<double>(i) + 0.5) / static_cast<double>(_ramp_samples);
+        _ramp[i] = static_cast<uint16_t>(std::min(std::lround(16384.0 * (1.0 - std::cos(phase))), 32767L));
+    }
 
     std::fill(_ring, _ring + _capacity, int16_t{0});
 }
@@ -112,10 +139,28 @@ PushResult StreamBuffer::push(SourceId id, const uint8_t* packet, size_t length)
     }
 
     if (jump > 0) {
-        add_gap(*source, Gap{.first = source->next_counter, .count = jump, .position = source->end, .slot = slot});
+        // The missing places are a gap, with the stream's last samples before it and the packet's
+        // first after it.
+        auto& gap = add_gap(*source, Gap{.first = source->next_counter,
+                                         .count = jump,
+                                         .position = source->end,
+                                         .slot = slot,
+                                         .cut = source->cut});
+        if (source->tail.length > 0) {
+            gap.before = std::make_unique<Edge>(source->tail);
+        }
+        gap.after = std::make_unique<Edge>();
+
+        lay(*source, position, pcm, samples, gap.after.get(), &source->tail, false);
+    } else {
+        // The packet goes on from the stream's last samples, which go in as they are. When the reader
+        // has ramped them out, the packet ramps in.
+        settle(source->tail, Ramp::None);
+
+        lay(*source, position, pcm, samples, nullptr, &source->tail, source->cut);
     }
 
-    place(*source, position, pcm, samples);
+    source->cut = false;
     source->end = position + samples;
     source->next_counter = counter + 1;
 
@@ -123,6 +168,11 @@ PushResult StreamBuffer::push(SourceId id, const uint8_t* packet, size_t length)
 }
 
 void StreamBuffer::read(int16_t* out, size_t samples) {
+    // The edges the block reaches go in first, ramped where the silence is still there.
+    for (auto& source : _sources) {
+        settle_until(source, _read + samples);
+    }
+
     // Past the ring's length the ring holds nothing, so a longer read ends in silence.
     for (size_t done = 0; done < samples;) {
         const auto index = static_cast<size_t>((_read + done) % _capacity);
@@ -135,31 +185,6 @@ void StreamBuffer::read(int16_t* out, size_t samples) {
     }
 
     _read += samples;
-
-    // A gap's place, once its first sample is read, has played as silence.
-    for (auto& source : _sources) {
-        while (!source.gaps.empty()) {
-            auto& gap = source.gaps.front();
-            if (gap.position >= _read) {
-                break;
-            }
-
-            const auto passed =
-                static_cast<uint32_t>(std::min<uint64_t>(gap.count, (_read - gap.position + gap.slot - 1) / gap.slot));
-
-            _stats.gaps_filled += passed;
-
-            gap.first += passed;
-            gap.count -= passed;
-            gap.position += uint64_t{passed} * gap.slot;
-
-            if (gap.count > 0) {
-                break;
-            }
-
-            source.gaps.erase(source.gaps.begin());
-        }
-    }
 
     std::erase_if(_sources,
                   [this](const Source& source) { return source.end <= _read && _read - source.end >= _grace; });
@@ -190,52 +215,89 @@ StreamBuffer::Source* StreamBuffer::find(SourceId id) {
 }
 
 void StreamBuffer::start(Source& source, uint32_t counter, const uint8_t* pcm, size_t samples) {
-    // A stream that jumps still has its tail ahead of the read position: it plays out, mixed with
-    // the new stream.
-    forget_gaps(source);
+    // A stream that jumps still has its tail ahead of the read position: it plays out and ramps out,
+    // mixed with the new stream.
+    end_stream(source);
 
     source.placed_samples = 0;
     source.placed_packets = 0;
 
     const auto position = _read + _lead;
 
-    place(source, position, pcm, samples);
+    // From silence, so it ramps in.
+    lay(source, position, pcm, samples, nullptr, &source.tail, true);
     source.end = position + samples;
     source.next_counter = counter + 1;
 }
 
-void StreamBuffer::place(Source& source, uint64_t position, const uint8_t* pcm, size_t samples) {
-    for (size_t done = 0; done < samples;) {
-        const auto index = static_cast<size_t>((position + done) % _capacity);
-        const auto chunk = std::min(samples - done, _capacity - index);
+void StreamBuffer::end_stream(Source& source) {
+    // Nothing comes for the stream's gaps any more, so what it holds goes in, ramped.
+    for (auto& gap : source.gaps) {
+        _stats.gaps_filled += gap.count;
 
-        for (size_t i = 0; i < chunk; i++) {
-            mix_sample(_ring[index + i], read_sample(pcm, done + i));
+        settle(gap.before, Ramp::Out);
+        settle(gap.after, Ramp::In);
+    }
+
+    source.gaps.clear();
+
+    settle(source.tail, Ramp::Out);
+    source.cut = false;
+}
+
+void StreamBuffer::lay(Source& source, uint64_t position, const uint8_t* pcm, size_t samples, Edge* head, Edge* tail,
+                       bool ramp_in) {
+    // A packet after a silence ramps in now: nothing can come before it any more. Those that may meet
+    // a silence keep their first or last samples out of the ring, as an edge. A packet shorter than
+    // two ramps that keeps both splits itself between them.
+    const auto ramp = ramp_in && !near_zero(read_sample(pcm, 0)) ? std::min(samples, _ramp_samples) : 0;
+    const auto both = head && tail;
+    const auto held_head = head ? std::min(both ? samples - samples / 2 : samples, _ramp_samples) : 0;
+    const auto held_tail = tail ? std::min(both ? samples / 2 : samples, _ramp_samples) : 0;
+
+    const auto sample = [&](size_t index) {
+        const auto value = read_sample(pcm, index);
+        return index < ramp ? ramped(value, index, ramp) : value;
+    };
+
+    if (head) {
+        head->position = position;
+        head->length = held_head;
+        for (size_t i = 0; i < held_head; i++) {
+            head->samples[i] = sample(i);
         }
+    }
 
-        done += chunk;
+    mix_into(position + held_head, samples - held_head - held_tail, [&](size_t i) { return sample(held_head + i); });
+
+    if (tail) {
+        const auto from = samples - held_tail;
+
+        tail->position = position + from;
+        tail->length = held_tail;
+        for (size_t i = 0; i < held_tail; i++) {
+            tail->samples[i] = sample(from + i);
+        }
     }
 
     source.placed_samples += samples;
     source.placed_packets++;
 }
 
-void StreamBuffer::add_gap(Source& source, const Gap& gap) {
+StreamBuffer::Gap& StreamBuffer::add_gap(Source& source, Gap&& gap) {
     if (source.gaps.size() >= MAX_GAPS) {
         // The oldest gap plays as silence, but a packet that comes for it is no longer placed.
-        _stats.gaps_filled += source.gaps.front().count;
+        auto& oldest = source.gaps.front();
+
+        _stats.gaps_filled += oldest.count;
+
+        settle(oldest.before, Ramp::Out);
+        settle(oldest.after, Ramp::In);
+
         source.gaps.erase(source.gaps.begin());
     }
 
-    source.gaps.push_back(gap);
-}
-
-void StreamBuffer::forget_gaps(Source& source) {
-    for (const auto& gap : source.gaps) {
-        _stats.gaps_filled += gap.count;
-    }
-
-    source.gaps.clear();
+    return source.gaps.emplace_back(std::move(gap));
 }
 
 PushResult StreamBuffer::fill_gap(Source& source, uint32_t counter, const uint8_t* pcm, size_t samples) {
@@ -247,32 +309,132 @@ PushResult StreamBuffer::fill_gap(Source& source, uint32_t counter, const uint8_
         return PushResult::LateOrDuplicate;
     }
 
-    const auto gap = *it;
-    const auto index = counter - gap.first;
-    const auto position = gap.position + uint64_t{index} * gap.slot;
+    const auto at = static_cast<size_t>(it - source.gaps.begin());
+    const auto index = counter - it->first;
+    const auto count = it->count;
+    const auto slot = it->slot;
+    const auto position = it->position + uint64_t{index} * slot;
+
+    Edge* head = nullptr;
+    Edge* tail = nullptr;
+
+    // The gap splits around the place it filled. The places after it stay a gap, with the packet's
+    // last samples before them; with none, the audio after the gap goes on from the packet.
+    if (index + 1 < count) {
+        source.gaps.insert(
+            source.gaps.begin() + static_cast<std::ptrdiff_t>(at) + 1,
+            Gap{.first = counter + 1, .count = count - index - 1, .position = position + slot, .slot = slot});
+
+        auto& rest = source.gaps[at + 1];
+        rest.after = std::move(source.gaps[at].after);
+        rest.before = std::make_unique<Edge>();
+        tail = rest.before.get();
+    } else {
+        settle(source.gaps[at].after, Ramp::None);
+    }
+
+    // The places before it stay a gap, with the packet's first samples after them. With none, the
+    // packet goes on from the audio before the gap, or ramps in when that has ramped out.
+    auto& gap = source.gaps[at];
+    const auto ramp_in = index == 0 && gap.cut;
+
+    if (index > 0) {
+        gap.count = index;
+        gap.after = std::make_unique<Edge>();
+        head = gap.after.get();
+    } else {
+        settle(gap.before, Ramp::None);
+    }
 
     // The packet keeps to its place, so a longer one does not run into the next.
-    place(source, position, pcm, std::min<size_t>(samples, gap.slot));
+    lay(source, position, pcm, std::min<size_t>(samples, slot), head, tail, ramp_in);
 
-    // The gap splits around the place it filled.
-    const Gap before{.first = gap.first, .count = index, .position = gap.position, .slot = gap.slot};
-    const Gap after{
-        .first = counter + 1,
-        .count = gap.count - index - 1,
-        .position = position + gap.slot,
-        .slot = gap.slot,
-    };
-
-    auto next = source.gaps.erase(it);
-    if (after.count > 0) {
-        next = source.gaps.insert(next, after);
-    }
-    if (before.count > 0) {
-        source.gaps.insert(next, before);
+    if (index == 0) {
+        source.gaps.erase(source.gaps.begin() + static_cast<std::ptrdiff_t>(at));
     }
 
     _stats.reordered++;
     return PushResult::Reordered;
+}
+
+void StreamBuffer::settle_until(Source& source, uint64_t until) {
+    // Gaps run in position order, so past the first one that the block leaves open, nothing reaches
+    // the block.
+    while (!source.gaps.empty()) {
+        auto& gap = source.gaps.front();
+
+        // The audio before the gap reaches the block with the gap still there.
+        if (gap.before && gap.before->position < until) {
+            gap.cut = settle(gap.before, Ramp::Out);
+        }
+
+        if (gap.position >= until) {
+            break;
+        }
+
+        // A gap's place, once its first sample is read, plays as silence.
+        const auto passed =
+            static_cast<uint32_t>(std::min<uint64_t>(gap.count, (until - gap.position + gap.slot - 1) / gap.slot));
+
+        _stats.gaps_filled += passed;
+
+        gap.first += passed;
+        gap.count -= passed;
+        gap.position += uint64_t{passed} * gap.slot;
+        gap.cut = true;
+
+        if (gap.count > 0) {
+            break;
+        }
+
+        // The audio after the gap follows a silence.
+        settle(gap.after, Ramp::In);
+        source.gaps.erase(source.gaps.begin());
+    }
+
+    // The stream's end reaches the block with nothing after it.
+    if (source.tail.length > 0 && source.tail.position < until) {
+        source.cut = settle(source.tail, Ramp::Out);
+    }
+}
+
+bool StreamBuffer::settle(Edge& edge, Ramp ramp) {
+    const auto length = edge.length;
+    if (length == 0) {
+        return false;
+    }
+
+    const auto at_silence = ramp == Ramp::In ? edge.samples[0] : edge.samples[length - 1];
+    const auto ramps = ramp != Ramp::None && !near_zero(at_silence);
+
+    mix_into(edge.position, length, [&](size_t i) {
+        if (!ramps) {
+            return edge.samples[i];
+        }
+        return ramped(edge.samples[i], ramp == Ramp::In ? i : length - 1 - i, length);
+    });
+
+    edge.length = 0;
+
+    return ramps;
+}
+
+bool StreamBuffer::settle(std::unique_ptr<Edge>& edge, Ramp ramp) {
+    if (!edge) {
+        return false;
+    }
+
+    const auto ramps = settle(*edge, ramp);
+    edge.reset();
+
+    return ramps;
+}
+
+int16_t StreamBuffer::ramped(int16_t sample, size_t index, size_t length) const {
+    // A shorter ramp takes the gain at the same fraction of the way.
+    const auto point = length == _ramp_samples ? index : (2 * index + 1) * _ramp_samples / (2 * length);
+
+    return static_cast<int16_t>((int32_t{sample} * _ramp[point] + (1 << 14)) >> 15);
 }
 
 uint32_t StreamBuffer::mean_packet(const Source& source) {

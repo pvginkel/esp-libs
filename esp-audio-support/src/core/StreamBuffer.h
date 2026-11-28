@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 // The configuration of a StreamBuffer. The streams are 16-bit mono PCM.
@@ -73,6 +75,18 @@ using SourceId = uint64_t;
 // - A stream runs dry when the read position passes its last sample. Its next packet within the
 //   grace resumes it, the lead ahead, and counts an underrun. After the grace, the stream has
 //   ended, and the source's next packet starts a new one.
+// - Where a stream meets silence, the stream ramps: out before a gap and in after it, out at its
+//   end and in at its start, the source alone before the sources mix. A hard cut between a sample
+//   and silence is a step, and a step clicks. The ramp is a raised cosine over 4 ms: it starts and
+//   ends flat, so it has no corner of its own to click, and a lost 20 ms packet dips for 28 ms.
+//   An edge whose sample at the silence is near zero has no step to hide and plays as it is.
+// - Until the reader gets there, a gap may still fill and a stream may still go on, so each source
+//   keeps the samples at its edges out of the ring: its stream's last ones, and those either side of
+//   each gap. When the reader's block reaches an edge with the silence still there, the edge ramps;
+//   when a packet fills the gap first, the edges go in as they are. So a packet that comes before
+//   the reader's block reaches the ramp before its place, in order or not, plays exactly as it
+//   came. One that comes after that, still in time for its place, ramps in, as does a stream that
+//   starts or resumes.
 // - The sources mix by adding, saturating at the 16-bit limits.
 //
 // The ring is the caller's, so the caller picks its memory. The class is not thread-safe: the
@@ -84,15 +98,38 @@ public:
     static constexpr size_t MAX_SOURCES = 8;
     // At most this many gaps stay open per source. Past it, the oldest can no longer be filled.
     static constexpr size_t MAX_GAPS = 32;
+    // The ramp at an edge of a silence: 4 ms, at most MAX_RAMP_SAMPLES, which is 4 ms at 48 kHz. An
+    // edge shorter than that, of a packet shorter than it, ramps across its length.
+    static constexpr uint32_t RAMP_MS = 4;
+    static constexpr size_t MAX_RAMP_SAMPLES = 192;
+    // An edge whose sample at the silence is this close to zero does not ramp: -60 dBFS.
+    static constexpr int16_t NEAR_ZERO = 32;
 
 private:
+    // Up to a ramp's length of one source's samples where its audio may meet silence, held out of
+    // the ring until the reader knows whether it does.
+    struct Edge {
+        uint64_t position{};
+        size_t length{};
+        std::array<int16_t, MAX_RAMP_SAMPLES> samples{};
+    };
+
     // A run of missing packets, `count` places of `slot` samples from `position`.
     struct Gap {
         uint32_t first;
         uint32_t count;
         uint64_t position;
         uint32_t slot;
+        // The audio before the first place was cut: it ramped out, or a place before it played as
+        // silence. The packet that fills the first place ramps in.
+        bool cut{};
+        // The samples that end before the gap and those that start after it, when it holds any. On
+        // the heap, so a gap stays small: the receiver's task has 4 KB of stack.
+        std::unique_ptr<Edge> before{};
+        std::unique_ptr<Edge> after{};
     };
+
+    enum class Ramp { None, In, Out };
 
     struct Source {
         SourceId id{};
@@ -105,12 +142,20 @@ private:
         uint32_t placed_packets{};
         // In counter order, which is also position order.
         std::vector<Gap> gaps;
+        // The stream's last samples.
+        Edge tail;
+        // The tail ramped out: the reader reached it with nothing after it. The next packet in order
+        // ramps in.
+        bool cut{};
     };
 
     int16_t* _ring;
     size_t _capacity;
     uint64_t _lead;
     uint64_t _grace;
+    size_t _ramp_samples;
+    // The ramp in, a Q15 gain a sample.
+    std::vector<uint16_t> _ramp;
     // Positions count samples from the buffer's start, and never wrap.
     uint64_t _read{};
     std::vector<Source> _sources;
@@ -139,6 +184,7 @@ public:
     size_t buffered_samples() const;
 
     size_t capacity() const { return _capacity; }
+    size_t ramp_samples() const { return _ramp_samples; }
     uint64_t read_position() const { return _read; }
     const StreamBufferStats& stats() const { return _stats; }
 
@@ -149,9 +195,16 @@ private:
     Source* find(SourceId id);
     bool fits(uint64_t position, size_t samples) const { return position + samples <= _read + _capacity; }
     void start(Source& source, uint32_t counter, const uint8_t* pcm, size_t samples);
-    void place(Source& source, uint64_t position, const uint8_t* pcm, size_t samples);
-    void add_gap(Source& source, const Gap& gap);
-    void forget_gaps(Source& source);
+    void end_stream(Source& source);
+    void lay(Source& source, uint64_t position, const uint8_t* pcm, size_t samples, Edge* head, Edge* tail,
+             bool ramp_in);
+    Gap& add_gap(Source& source, Gap&& gap);
     PushResult fill_gap(Source& source, uint32_t counter, const uint8_t* pcm, size_t samples);
+    void settle_until(Source& source, uint64_t until);
+    bool settle(Edge& edge, Ramp ramp);
+    bool settle(std::unique_ptr<Edge>& edge, Ramp ramp);
+    int16_t ramped(int16_t sample, size_t index, size_t length) const;
+    template <typename Sample>
+    void mix_into(uint64_t position, size_t count, Sample sample);
     static uint32_t mean_packet(const Source& source);
 };
