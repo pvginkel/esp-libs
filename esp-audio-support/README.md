@@ -13,14 +13,15 @@ natively:
 - `Gain`: the volume, from 0 to 1, as a gain in dB. 0 mutes.
 - `AutoVolume`: an optional stage that holds the level at or below a target.
 - `ToneSource`: bursts of a sine, a local source the player mixes in.
+- `PeakingFilter`: a peaking EQ, one biquad, the player's notch on a speaker's resonance.
 
 The ESP-IDF side is in `src/`, with its headers in `src/include/`:
 
 - `I2SOutput`: the I2S channel, TX only, on its own task.
 - `UDPReceiver`: a UDP port on its own task, each datagram handed on with its sender, and a `send()`
   from the same port.
-- `AudioPlayer`: the stream buffer and a tone, through the volume, out on an `I2SOutput`, with the
-  stream in on a `UDPReceiver` once `listen()` opens it.
+- `AudioPlayer`: the stream buffer and a tone, through the notch and the volume, out on an
+  `I2SOutput`, with the stream in on a `UDPReceiver` once `listen()` opens it.
 
 ToiletAutomation and Intercom use it. Intercom also sends its microphone from the player's port and
 feeds its echo canceller from the output's played-samples tap.
@@ -95,6 +96,23 @@ when a packet fills the gap first, the edges go in as they are.
 `Gain(volume, min_db, max_db)` maps a volume above 0 linearly onto `min_db` to `max_db`, by default
 -40 dB to 0 dB, so 0.5 is -20 dB. A change of the volume ramps across the next block.
 
+## `PeakingFilter`
+
+`PeakingFilter(sample_rate_hz)` is one biquad, the RBJ Audio EQ Cookbook's peaking EQ. It cuts or
+lifts a band around a centre frequency by a gain in dB and leaves the rest of the spectrum near
+0 dB. Q sets the width: `f0 / (2 Q)` either side of the centre, the gain is half of it in dB. A lift
+saturates at full scale.
+
+`set(frequency_hz, gain_db, q)` answers whether it took the setting:
+
+- a gain of 0 dB turns it off, whatever the frequency and Q, and the samples pass untouched;
+- a frequency outside 0 to half the sample rate, a Q that is not positive, or a value that is not
+  finite is refused, and the filter stays as it was, on or off;
+- a change while it is on keeps the filter's state, so it does not click.
+
+Its use is a cut of 10 to 20 dB where a case rattles. Intercom's bench case resonates at 225 Hz,
+and Intercom cuts 10 dB at 223 Hz, Q 6 (its audio plan, W11.3).
+
 ## `AudioPlayer`
 
 `AudioPlayer::begin(config)` allocates the ring and starts the output, idle. Each block the output
@@ -103,14 +121,20 @@ asks for goes through these steps, in order:
 1. the stream buffer's next block;
 2. `AutoVolume`, when it is on;
 3. the tone, mixed in;
-4. the volume, last, so it sets the level of the tone as well as the stream.
+4. the notch, a `PeakingFilter`, when it is on;
+5. the volume, last, so it sets the level of the tone as well as the stream.
 
-The output plays while the stream buffer has a stream, its grace included, or the tone plays. It
-stops when neither has anything. Every function may be called from any task: a lock guards the
-buffer, the tone and the volume against the output's task.
+The output's played-samples tap sees each block as it leaves, so an echo canceller's reference has
+the notch in it. The output plays while the stream buffer has a stream, its grace included, or the
+tone plays. It stops when neither has anything. Every function may be called from any task: a lock
+guards the buffer, the tone, the notch and the volume against the output's task.
 
 - `set_volume(volume)`, `get_volume()` and `get_volume_db()`: the volume, from 0 to 1, as `Gain`
   maps it.
+- `set_notch(frequency_hz, gain_db, q)` and `get_notch(frequency_hz, gain_db, q)`: the notch, at
+  once, also while playing, as `PeakingFilter::set()` takes it. `set_notch()` answers whether it took
+  the setting, and a refused one leaves the notch as it was. `get_notch()` answers 0 for all three
+  while it is off.
 - `play_tone(frequency_hz, duration_ms, level, count, pause_ms)`: bursts of a sine, `level` of full
   scale before the volume. It replaces a tone that still plays.
 - `push(source, packet, length)`: a stream's packet into the stream buffer.
@@ -148,6 +172,7 @@ and for its end, with what it counted from start to end. An underrun logs a warn
 | `volume` | 1 | The volume it starts at. |
 | `min_db`, `max_db` | -40, 0 | The range in dB that the volume maps onto. |
 | `auto_volume`, `auto_volume_target_db` | false, -18 | `AutoVolume` on the stream, and its target. |
+| `notch_hz`, `notch_db`, `notch_q` | 0, 0, 4 | The notch at `begin()`, as `set_notch()` takes it. A gain of 0 dB leaves it off, and so does a setting it refuses, with a warning in the log. |
 | `task_priority`, `task_core` | 7, no affinity | The output's task. |
 | `receiver_task_priority`, `receiver_task_core` | 8, no affinity | The receiver's task, above the output's, so a burst of packets drains from lwIP's queue before it overflows (Intercom's finding H5). |
 

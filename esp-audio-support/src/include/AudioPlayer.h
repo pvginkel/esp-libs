@@ -8,6 +8,7 @@
 #include "Gain.h"
 #include "I2SOutput.h"
 #include "Mutex.h"
+#include "PeakingFilter.h"
 #include "StreamBuffer.h"
 #include "ToneSource.h"
 #include "UDPReceiver.h"
@@ -37,6 +38,12 @@ struct AudioPlayerConfig {
     // AutoVolume on the stream, before the tone is mixed in and the volume is applied.
     bool auto_volume = false;
     float auto_volume_target_db = -18.0f;
+    // A notch on the speaker's resonance (PeakingFilter), after the tone is mixed in and before the
+    // volume. A gain of 0 dB leaves it off, as does a setting PeakingFilter refuses. set_notch()
+    // changes it while playing.
+    float notch_hz = 0.0f;
+    float notch_db = 0.0f;
+    float notch_q = 4.0f;
     // The output's task.
     UBaseType_t task_priority = 7;
     BaseType_t task_core = tskNO_AFFINITY;
@@ -55,23 +62,25 @@ struct AudioPlayerStats {
     UDPReceiverStats receiver;
 };
 
-// The speaker: the stream buffer and a tone, mixed, through the volume, out on I2S.
+// The speaker: the stream buffer and a tone, mixed, through the notch and the volume, out on I2S.
 //
 // Each block the output asks for is the stream buffer's next, then AutoVolume when it is on, then the
-// tone mixed in, then the volume. The output plays while the stream buffer has a stream, its grace
-// included, or the tone plays, and stops when neither has anything.
+// tone mixed in, then the notch when it is on, then the volume. The output's tap sees the block as it
+// leaves, so an echo canceller's reference has the notch in it. The output plays while the stream
+// buffer has a stream, its grace included, or the tone plays, and stops when neither has anything.
 //
 // listen() opens the UDP port the stream comes in on: the first packet starts the output, and the
 // output stops once the stream has run dry and its grace has passed. send() sends from that port.
 //
-// Every function may be called from any task: a lock guards the buffer, the tone and the volume
-// against the output's task.
+// Every function may be called from any task: a lock guards the buffer, the tone, the notch and the
+// volume against the output's task.
 class AudioPlayer {
     AudioPlayerConfig _config;
     int16_t* _ring{};
     std::optional<StreamBuffer> _buffer;
     std::optional<ToneSource> _tone;
     std::optional<AutoVolume> _auto_volume;
+    std::optional<PeakingFilter> _notch;
     Gain _gain;
     I2SOutput _output;
     UDPReceiver _receiver;
@@ -98,6 +107,13 @@ public:
     float get_volume() const;
     // The gain the volume maps to: negative infinity when muted.
     float get_volume_db() const;
+
+    // The notch on the speaker's resonance, at once, also while playing. A gain of 0 dB turns it off.
+    // A frequency outside 0 to half the sample rate or a Q that is not positive is refused, and leaves
+    // the notch as it was (PeakingFilter::set()). Answers whether it took the setting.
+    bool set_notch(float frequency_hz, float gain_db, float q);
+    // Its settings, all 0 while it is off.
+    void get_notch(float& frequency_hz, float& gain_db, float& q) const;
 
     // Plays `count` bursts of a sine, `pause_ms` apart, over whatever else plays, at a peak of `level`
     // (0 to 1 of full scale) before the volume. It replaces a tone that is still playing.

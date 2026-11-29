@@ -51,6 +51,11 @@ esp_err_t AudioPlayer::begin(const AudioPlayerConfig& config, I2SOutputTap tap) 
 
     _buffer.emplace(buffer_config, _ring);
     _tone.emplace(config.sample_rate_hz);
+    _notch.emplace(config.sample_rate_hz);
+    if (!_notch->set(config.notch_hz, config.notch_db, config.notch_q)) {
+        ESP_LOGW(TAG, "Notch at %.1f Hz, %.1f dB, Q %.2f refused; it stays off", config.notch_hz, config.notch_db,
+                 config.notch_q);
+    }
     _gain = Gain(config.volume, config.min_db, config.max_db);
     if (config.auto_volume) {
         _auto_volume.emplace(config.sample_rate_hz, config.auto_volume_target_db);
@@ -58,9 +63,13 @@ esp_err_t AudioPlayer::begin(const AudioPlayerConfig& config, I2SOutputTap tap) 
 
     ESP_LOGI(TAG,
              "Ring of %" PRIu32 " ms, %zu bytes in %s; lead %" PRIu32 " ms, grace %" PRIu32
-             " ms; volume on %.0f to %.0f dB; AutoVolume %s",
+             " ms; volume on %.0f to %.0f dB; AutoVolume %s; notch %s",
              config.depth_ms, ring_bytes, config.buffer_in_psram ? "PSRAM" : "internal RAM", config.lead_ms,
-             config.grace_ms, config.min_db, config.max_db, config.auto_volume ? "on" : "off");
+             config.grace_ms, config.min_db, config.max_db, config.auto_volume ? "on" : "off",
+             _notch->active() ? "on" : "off");
+    if (_notch->active()) {
+        ESP_LOGI(TAG, "Notch at %.1f Hz, %.1f dB, Q %.2f", _notch->frequency_hz(), _notch->gain_db(), _notch->q());
+    }
 
     const I2SOutputConfig output_config = {
         .port = config.i2s_port,
@@ -94,6 +103,32 @@ float AudioPlayer::get_volume_db() const {
     auto lock = _lock.take();
 
     return _gain.get_db();
+}
+
+bool AudioPlayer::set_notch(float frequency_hz, float gain_db, float q) {
+    bool taken;
+    {
+        auto lock = _lock.take();
+
+        taken = _notch->set(frequency_hz, gain_db, q);
+    }
+
+    if (!taken) {
+        ESP_LOGW(TAG, "Notch at %.1f Hz, %.1f dB, Q %.2f refused; it stays as it was", frequency_hz, gain_db, q);
+    } else if (gain_db != 0.0f) {
+        ESP_LOGI(TAG, "Notch at %.1f Hz, %.1f dB, Q %.2f", frequency_hz, gain_db, q);
+    } else {
+        ESP_LOGI(TAG, "Notch off");
+    }
+    return taken;
+}
+
+void AudioPlayer::get_notch(float& frequency_hz, float& gain_db, float& q) const {
+    auto lock = _lock.take();
+
+    frequency_hz = _notch->frequency_hz();
+    gain_db = _notch->gain_db();
+    q = _notch->q();
 }
 
 void AudioPlayer::play_tone(float frequency_hz, uint32_t duration_ms, float level, uint32_t count, uint32_t pause_ms) {
@@ -230,6 +265,7 @@ bool AudioPlayer::fill(int16_t* block, size_t count) {
             }
 
             _tone->mix(block, count);
+            _notch->process(block, count);
             _gain.process(block, count);
 
             filled = true;
