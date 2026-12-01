@@ -465,6 +465,7 @@ void MQTTConnection::publish_discovery(const char* component, const MQTTDiscover
                             strformat(CONFIG_MQTT_TOPIC_PREFIX "/%s/state", _device_id).c_str());
     cJSON_AddStringToObject(availability_item, "value_template", "{{ value_json.online }}");
     cJSON_AddBoolToObject(availability_item, "payload_available", true);
+    cJSON_AddBoolToObject(availability_item, "payload_not_available", false);
 
     cJSON_AddStringToObject(root, "availability_mode", "all");
 
